@@ -4,8 +4,26 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _normalize_pg_url(url: str, driver: str) -> str:
+    """Force a Postgres URL onto a specific SQLAlchemy driver.
+
+    Managed hosts (Render, Railway, Heroku, …) hand out plain
+    ``postgres://`` / ``postgresql://`` connection strings. This app needs the
+    async ``+asyncpg`` driver for the API engine and the sync ``+psycopg2``
+    driver for Alembic/Celery, so we rewrite the scheme accordingly while
+    leaving the credentials/host/path untouched.
+    """
+
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://"):]
+    for prefix in ("postgresql+asyncpg://", "postgresql+psycopg2://", "postgresql://"):
+        if url.startswith(prefix):
+            return f"postgresql+{driver}://" + url[len(prefix):]
+    return url
 
 
 def _find_env_file() -> tuple[str, ...]:
@@ -37,9 +55,11 @@ class Settings(BaseSettings):
     app_secret_key: str = "change-me"
     api_key: str = Field(default="dev-api-key", description="Static API key for internal use")
 
-    # Database
+    # Database. ``sync_database_url`` is optional — when omitted it is derived
+    # from ``database_url`` (same DB, psycopg2 driver), so a single managed
+    # ``DATABASE_URL`` is enough to deploy.
     database_url: str = "postgresql+asyncpg://ctscraper:ctscraper_dev_password@db:5432/ctscraper"
-    sync_database_url: str = "postgresql+psycopg2://ctscraper:ctscraper_dev_password@db:5432/ctscraper"
+    sync_database_url: str | None = None
 
     # Redis / Celery
     redis_url: str = "redis://redis:6379/0"
@@ -79,6 +99,17 @@ class Settings(BaseSettings):
     # robots.txt politeness
     scraper_respect_robots: bool = True
     scraper_robots_url: str = "https://www.canadiantire.ca/robots.txt"
+
+    @model_validator(mode="after")
+    def _coerce_db_drivers(self) -> "Settings":
+        """Pin the async/sync drivers and derive the sync URL when unset."""
+
+        self.database_url = _normalize_pg_url(self.database_url, "asyncpg")
+        if not self.sync_database_url:
+            self.sync_database_url = _normalize_pg_url(self.database_url, "psycopg2")
+        else:
+            self.sync_database_url = _normalize_pg_url(self.sync_database_url, "psycopg2")
+        return self
 
 
 @lru_cache
